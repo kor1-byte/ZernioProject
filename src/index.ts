@@ -572,7 +572,8 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
   const finalRedirect = url.searchParams.get("final_redirect") || "";
   const accountId = url.searchParams.get("accountId") || url.searchParams.get("account_id") || "";
   const state = url.searchParams.get("state") || "";
-  const error = url.searchParams.get("error") || "";
+  const error = url.searchParams.get("error") || url.searchParams.get("error_code") || "";
+  const errorDesc = url.searchParams.get("error_description") || url.searchParams.get("errorDescription") || url.searchParams.get("message") || "";
 
   // Validate finalRedirect
   let redirectTarget: string;
@@ -587,8 +588,9 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
 
   // Debug log every callback for 1h
   const ts = Date.now();
-  console.log("[callback]", { nick, profileId, stateLen: state.length, accountId: accountId.slice(0, 12), error, hasState: !!state });
-  ctx.waitUntil(env.KV.put(`debug:callback:${ts}:${nick}`, JSON.stringify({ ts, nick, profileId, finalRedirect, accountId, state, error, ua: request.headers.get("user-agent") || "" }), { expirationTtl: 3600 }));
+  const allParams = Object.fromEntries(url.searchParams.entries());
+  console.log("[callback]", { nick, profileId, stateLen: state.length, accountId: accountId.slice(0, 12), error, errorDesc: errorDesc.slice(0, 200), hasState: !!state, allParams: JSON.stringify(allParams).slice(0, 800) });
+  ctx.waitUntil(env.KV.put(`debug:callback:${ts}:${nick}`, JSON.stringify({ ts, nick, profileId, finalRedirect, accountId, state, error, errorDesc, allParams, ua: request.headers.get("user-agent") || "" }), { expirationTtl: 3600 }));
 
   // Single-use state validation — best-effort (KV race + Zernio stripping)
   let stateData: Storage.StatePayload | null = null;
@@ -670,7 +672,7 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
     }
   } else {
     const chats = await Storage.listTgChats(env.KV);
-    const msg = `⚠️ *${nick}* — OAuth error: ${error}`;
+    const msg = `⚠️ *${nick}* — OAuth error: ${error}${errorDesc ? " — " + errorDesc.slice(0, 200) : ""}`;
     ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"))));
   }
 

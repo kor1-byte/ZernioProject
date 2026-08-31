@@ -283,7 +283,7 @@ export async function createConnectLink(
 ): Promise<{ authUrl: string }> {
   const url = zUrl(
     host,
-    `/v1/connect/googleads/ads?profileId=${encodeURIComponent(profileId)}&redirect_url=${encodeURIComponent(redirectUrl)}`,
+    `/v1/connect/googleads/ads?profileId=${encodeURIComponent(profileId)}&redirect_url=${encodeURIComponent(redirectUrl)}&force=true`,
   );
   const res = await fetch(url, {
     method: "GET",

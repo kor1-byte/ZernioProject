@@ -1,0 +1,18 @@
+{
+  "name": "zernioproject",
+  "main": "src/index.ts",
+  "compatibility_date": "2024-11-27",
+  "compatibility_flags": ["nodejs_compat"],
+  "kv_namespaces": [
+    {
+      "binding": "KV",
+      "id": "bea91d8401c04601b49476c565f9a006",
+      "preview_id": "bea91d8401c04601b49476c565f9a006"
+    }
+  ],
+  "vars": {
+    "ZERNIO_HOST": "https://zernio.com/api",
+    "ALLOWED_TG_USER_IDS": "7597538243",
+    "PROVIDER_KEY": "zernio"
+  }
+}

@@ -1,0 +1,16 @@
+# Local development variables for `wrangler dev --local`
+# Copy this file to .dev.vars and fill in real values (never commit .dev.vars)
+
+# Telegram Bot Token (get from @BotFather)
+TELEGRAM_BOT_TOKEN="123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
+
+# Comma-separated Telegram user IDs allowed to manage nicknames
+ALLOWED_TG_USER_IDS="123456789,987654321"
+
+# Zernio host (default)
+ZERNIO_HOST="https://zernio.com/api"
+
+# Example per-nickname Zernio API keys (dummy values - do NOT use as global credentials)
+# Real keys are stored per-nickname in KV via Telegram /add command
+# Example: sk_dummy_example_key_do_not_use
+# Example: zrk_dummy_example_key_do_not_use

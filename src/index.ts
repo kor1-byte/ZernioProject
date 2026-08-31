@@ -488,55 +488,38 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
     return new Response("Missing or invalid final_redirect", { status: 400, headers: corsHeaders() });
   }
 
-  // Single-use state validation — prevents back-button replay and CSRF
+  // Single-use state validation — best-effort (KV race + Zernio stripping)
   let stateData: Storage.StatePayload | null = null;
   if (state) {
     stateData = await Storage.getState(env.KV, state);
     if (!stateData) {
-      // State missing or already used (back-button replay) — just redirect, no Telegram
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: redirectTarget,
-          "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-          Pragma: "no-cache",
-          ...corsHeaders(),
-        },
-      });
-    }
-    // Validate state matches query (basic tamper check)
-    if (stateData.nick !== nick || stateData.profileId !== profileId) {
+      // State missing or already used (KV eventual consistency or back-button replay).
+      // Don't block — fall through to dedup below. Dedup on callback:profileId will prevent duplicate Telegram.
+    } else {
+      // Validate state matches query (basic tamper check)
+      if (stateData.nick !== nick || stateData.profileId !== profileId) {
+        await Storage.deleteState(env.KV, state);
+        return new Response(null, {
+          status: 302,
+          headers: {
+            Location: redirectTarget,
+            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+            Pragma: "no-cache",
+            ...corsHeaders(),
+          },
+        });
+      }
+      // Consume state — single use (best-effort)
       await Storage.deleteState(env.KV, state);
-      return new Response(null, {
-        status: 302,
-        headers: {
-          Location: redirectTarget,
-          "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-          Pragma: "no-cache",
-          ...corsHeaders(),
-        },
-      });
     }
-    // Consume state — single use
-    await Storage.deleteState(env.KV, state);
-  } else {
-    // No state — legacy or manual hit. For security, require state for new flows.
-    // Allow without state only if accountId present and we can verify via health gate below,
-    // but back-button without state should not notify. We treat missing state as replay
-    // and only allow if we can prove health increased? For now, redirect without notify.
-    // To keep backward compat for old links, we will run health-gate but not strictly require state.
-    // However to fix reported bug, missing state should NOT notify.
-    // We will let health-gate decide — but we mark stateData as null and skip notify if no health increase.
   }
 
   const success = !error;
   if (success) {
-    // Only notify if we have valid state (single-use) or accountId (legacy webhook-style)
-    // This prevents back-button false-positive where callback is replayed without new account
-    let shouldNotify = false;
-    if (stateData) shouldNotify = true;
-    else if (accountId) shouldNotify = true;
-    // No state and no accountId (e.g., manual curl or back replay after state consumed) -> no Telegram
+    // Notify on any successful OAuth — dedup below prevents back-button duplicate.
+    // Previous strict state-only gate broke legitimate flows when KV was eventually consistent
+    // or Zernio stripped the state param. Dedup on `callback:nick:profileId` (120s) is the back-button guard.
+    const shouldNotify = true;
 
     if (shouldNotify) {
       const dedupSuffix = accountId ? `${nick}:${accountId}` : `callback:${nick}:${profileId}`;

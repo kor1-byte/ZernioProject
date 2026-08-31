@@ -507,6 +507,64 @@ async function handleDebugCallbackLog(request: Request, env: Env): Promise<Respo
   return jsonWithCors({ logs });
 }
 
+async function handleDebugWebhookLog(request: Request, env: Env): Promise<Response> {
+  const logs: Array<Record<string, unknown>> = [];
+  let cursor: string | undefined = undefined;
+  while (logs.length < 20) {
+    const page: KVNamespaceListResult<unknown> = await env.KV.list({ prefix: "debug:webhook:", cursor });
+    for (const k of page.keys) {
+      const v = await env.KV.get(k.name);
+      if (v) try { logs.push(JSON.parse(v)); } catch { logs.push({ raw: v }); }
+      if (logs.length >= 20) break;
+    }
+    if (page.list_complete) break;
+    cursor = page.cursor;
+  }
+  logs.sort((a, b) => Number((b as Record<string, unknown>)["ts"] || 0) - Number((a as Record<string, unknown>)["ts"] || 0));
+  return jsonWithCors({ logs });
+}
+
+async function handleTestTelegram(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const chats = await Storage.listTgChats(env.KV);
+  if (chats.length === 0) return jsonWithCors({ error: "no chats" }, 404);
+  const msg = `🔧 Test Telegram OK — ${new Date().toISOString()}`;
+  ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg))));
+  return jsonWithCors({ ok: true, chats: chats.map((c) => ({ id: c.id, type: c.type })) });
+}
+
+async function handleDiag(request: Request, env: Env): Promise<Response> {
+  const host = normalizeHost(env.ZERNIO_HOST);
+  const entries = await Storage.listNicknames(env.KV);
+  const rows: Array<Record<string, unknown>> = [];
+  for (const { nick, record } of entries) {
+    const r: Record<string, unknown> = { nick, apiKeyPresent: !!record.apiKey, apiKeyPrefix: record.apiKey ? record.apiKey.slice(0, 4) : null, storedProfileId: record.profileId };
+    try {
+      const c = await countForNickSharded(host, record.apiKey, nick);
+      r["health"] = c;
+      const raw0 = await fetchRawAccounts(host, record.apiKey, c.profileIds.slot0);
+      const raw1 = await fetchRawAccounts(host, record.apiKey, c.profileIds.slot1);
+      r["rawCounts"] = { slot0: raw0.length, slot1: raw1.length };
+      r["raw0"] = raw0.slice(0, 2);
+      r["raw1"] = raw1.slice(0, 2);
+      r["status"] = "OK";
+    } catch (e) {
+      r["status"] = "ERROR";
+      r["error"] = String(e).slice(0, 300);
+    }
+    rows.push(r);
+  }
+  const dedupKeys: string[] = [];
+  let cursor: string | undefined = undefined;
+  while (true) {
+    const page: KVNamespaceListResult<unknown> = await env.KV.list({ prefix: "dedup:", cursor });
+    for (const k of page.keys) dedupKeys.push(k.name);
+    if (page.list_complete) break;
+    cursor = page.cursor;
+    if (dedupKeys.length > 20) break;
+  }
+  return jsonWithCors({ worker: "diag", host, entries: rows, dedupKeys, time: new Date().toISOString() });
+}
+
 async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   const nick = url.searchParams.get("nick") || "";
@@ -629,10 +687,13 @@ async function handleZernioWebhook(request: Request, env: Env, ctx: ExecutionCon
   } catch {
     return jsonWithCors({ error: "invalid json" }, 400);
   }
-  const event = (body["event"] as string) || (body["type"] as string) || "";
-  const accountId = (body["accountId"] as string) || (body["account_id"] as string) || (body["accountId"] as string) || "";
-  const profileId = (body["profileId"] as string) || (body["profile_id"] as string) || "";
-  const platform = (body["platform"] as string) || "";
+  ctx.waitUntil(env.KV.put(`debug:webhook:${Date.now()}`, JSON.stringify(body).slice(0, 3000), { expirationTtl: 3600 }));
+  console.log("[webhook]", JSON.stringify(body).slice(0, 1200));
+  const accountObj = (body["account"] as Record<string, unknown>) || (body["data"] as Record<string, unknown>) || {};
+  const event = (body["event"] as string) || (body["type"] as string) || (accountObj["event"] as string) || "";
+  const accountId = (body["accountId"] as string) || (body["account_id"] as string) || (accountObj["accountId"] as string) || (accountObj["account_id"] as string) || (accountObj["id"] as string) || "";
+  const profileId = (body["profileId"] as string) || (body["profile_id"] as string) || (accountObj["profileId"] as string) || (accountObj["profile_id"] as string) || (accountObj["profileId"] as string) || "";
+  const platform = (body["platform"] as string) || (accountObj["platform"] as string) || (accountObj["provider"] as string) || "";
 
   if (event !== "account.connected" && event !== "account_connected") {
     return jsonWithCors({ ok: true, ignored: true });
@@ -849,6 +910,21 @@ export default {
 
       if (pathname === "/api/debug/callback-log" && method === "GET") {
         const resp = await handleDebugCallbackLog(request, env);
+        return withCors(resp);
+      }
+
+      if (pathname === "/api/debug/webhook-log" && method === "GET") {
+        const resp = await handleDebugWebhookLog(request, env);
+        return withCors(resp);
+      }
+
+      if (pathname === "/api/diag" && method === "GET") {
+        const resp = await handleDiag(request, env);
+        return withCors(resp);
+      }
+
+      if (pathname === "/api/test-telegram" && (method === "GET" || method === "POST")) {
+        const resp = await handleTestTelegram(request, env, ctx);
         return withCors(resp);
       }
 

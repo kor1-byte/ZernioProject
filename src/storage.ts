@@ -16,6 +16,10 @@ export function awaitingKey(chatId: string | number): string {
   return `tg:awaiting:${chatId}`;
 }
 
+export function stateKey(state: string): string {
+  return `state:${state}`;
+}
+
 // Nickname records
 
 export async function getNickname(
@@ -133,6 +137,33 @@ export async function setAwaiting(kv: KVNamespace, chatId: string | number, valu
 
 export async function clearAwaiting(kv: KVNamespace, chatId: string | number): Promise<void> {
   await kv.delete(awaitingKey(chatId));
+}
+
+export interface StatePayload {
+  nick: string;
+  profileId: string;
+  finalRedirect: string;
+  used: number;
+  totalBefore: number;
+  createdAt: number;
+}
+
+export async function getState(kv: KVNamespace, state: string): Promise<StatePayload | null> {
+  const raw = await kv.get(stateKey(state));
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as StatePayload;
+  } catch {
+    return null;
+  }
+}
+
+export async function putState(kv: KVNamespace, state: string, payload: StatePayload, ttlSeconds = 600): Promise<void> {
+  await kv.put(stateKey(state), JSON.stringify(payload), { expirationTtl: ttlSeconds });
+}
+
+export async function deleteState(kv: KVNamespace, state: string): Promise<void> {
+  await kv.delete(stateKey(state));
 }
 
 // Chat upsert helper

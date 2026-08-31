@@ -156,21 +156,37 @@ export async function getProfileIdForNick(
 // Count connections
 // ---------------------------------------------------------------------------
 
+export async function fetchRawAccounts(
+  host: string,
+  apiKey: string,
+  profileId: string,
+): Promise<Array<Record<string, unknown>>> {
+  const url = zUrl(host, `/v1/accounts?profileId=${encodeURIComponent(profileId)}&platform=googleads`);
+  const res = await fetch(url, { method: "GET", headers: authHeaders(apiKey) });
+  if (!res.ok) {
+    if (res.status === 404) return [];
+    const txt = await res.text();
+    throw new Error(`fetchRawAccounts failed ${res.status}: ${txt}`);
+  }
+  const data = (await res.json()) as unknown;
+  let arr: Array<Record<string, unknown>> | null = null;
+  if (Array.isArray(data)) arr = data as Array<Record<string, unknown>>;
+  else if (typeof data === "object" && data !== null) {
+    const obj = data as Record<string, unknown>;
+    if (Array.isArray(obj["data"])) arr = obj["data"] as Array<Record<string, unknown>>;
+    else if (Array.isArray(obj["accounts"])) arr = obj["accounts"] as Array<Record<string, unknown>>;
+    else if (Array.isArray(obj["items"])) arr = obj["items"] as Array<Record<string, unknown>>;
+  }
+  return arr || [];
+}
+
 export async function countConnectionsZ(
   host: string,
   apiKey: string,
   profileId: string,
 ): Promise<number> {
-  const url = zUrl(host, `/v1/accounts?profileId=${encodeURIComponent(profileId)}&platform=googleads`);
-  const res = await fetch(url, { method: "GET", headers: authHeaders(apiKey) });
-  if (!res.ok) {
-    // If profile has no accounts, some APIs return 404 -> treat as 0
-    if (res.status === 404) return 0;
-    const txt = await res.text();
-    throw new Error(`countConnectionsZ failed ${res.status}: ${txt}`);
-  }
-  const data = (await res.json()) as unknown;
-  return countRelevantAccounts(data);
+  const arr = await fetchRawAccounts(host, apiKey, profileId);
+  return countRelevantAccounts(arr);
 }
 
 function countRelevantAccounts(data: unknown): number {
@@ -194,14 +210,8 @@ function countRelevantAccounts(data: unknown): number {
       if (acc["platform"] !== undefined || acc["provider"] !== undefined) continue;
     }
     const status = String(acc["status"] || acc["state"] || "").toLowerCase();
+    // Only skip hard-disconnected; keep invalid/expired visible so health doesn't hide occupied slot
     if (status === "disconnected" || status === "revoked") continue;
-    // handle invalid / token-invalid
-    if (status === "invalid" || status === "token_invalid" || status === "token-invalid") continue;
-    // also check explicit token status fields
-    const tokenStatus = String((acc["tokenStatus"] as string) || (acc["token_status"] as string) || "").toLowerCase();
-    if (tokenStatus === "invalid" || tokenStatus === "expired") continue;
-    // If account has isValid false, skip
-    if (acc["isValid"] === false || acc["is_valid"] === false) continue;
     count++;
   }
   return count;

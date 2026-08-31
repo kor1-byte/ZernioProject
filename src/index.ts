@@ -6,6 +6,7 @@ import {
   createConnectLink,
   pickFreeKey,
   isCapacityConflict,
+  fetchRawAccounts,
 } from "./zernio";
 import { handleTelegramUpdate, sendTelegramMessage } from "./telegram";
 
@@ -453,6 +454,10 @@ async function handleHealth(request: Request, env: Env): Promise<Response> {
   const host = normalizeHost(env.ZERNIO_HOST);
   try {
     const c = await countForNickSharded(host, rec.apiKey, nick);
+    // Auto-fix stale KV profileId
+    if (rec.profileId !== c.profileIds.slot0) {
+      await Storage.putNickname(env.KV, nick, { ...rec, profileId: c.profileIds.slot0, secret: c.profileIds.slot0 });
+    }
     return jsonWithCors({
       nick,
       used: c.total,
@@ -466,6 +471,40 @@ async function handleHealth(request: Request, env: Env): Promise<Response> {
   } catch (e) {
     return jsonWithCors({ error: String(e) }, 500);
   }
+}
+
+async function handleHealthRaw(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const nick = url.searchParams.get("nick");
+  if (!nick) return jsonWithCors({ error: "nick is required" }, 400);
+  const rec = await Storage.getNickname(env.KV, nick);
+  if (!rec) return jsonWithCors({ error: "nickname not found" }, 404);
+  const host = normalizeHost(env.ZERNIO_HOST);
+  try {
+    const c = await countForNickSharded(host, rec.apiKey, nick);
+    const raw0 = await fetchRawAccounts(host, rec.apiKey, c.profileIds.slot0);
+    const raw1 = await fetchRawAccounts(host, rec.apiKey, c.profileIds.slot1);
+    return jsonWithCors({ nick, total: c.total, counts: c.counts, profileIds: c.profileIds, raw: { slot0: raw0, slot1: raw1 } });
+  } catch (e) {
+    return jsonWithCors({ error: String(e) }, 500);
+  }
+}
+
+async function handleDebugCallbackLog(request: Request, env: Env): Promise<Response> {
+  const logs: Array<Record<string, unknown>> = [];
+  let cursor: string | undefined = undefined;
+  while (logs.length < 20) {
+    const page: KVNamespaceListResult<unknown> = await env.KV.list({ prefix: "debug:callback:", cursor });
+    for (const k of page.keys) {
+      const v = await env.KV.get(k.name);
+      if (v) try { logs.push(JSON.parse(v)); } catch { logs.push({ raw: v }); }
+      if (logs.length >= 20) break;
+    }
+    if (page.list_complete) break;
+    cursor = page.cursor;
+  }
+  logs.sort((a, b) => Number(b["ts"] || 0) - Number(a["ts"] || 0));
+  return jsonWithCors({ logs });
 }
 
 async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -488,73 +527,98 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
     return new Response("Missing or invalid final_redirect", { status: 400, headers: corsHeaders() });
   }
 
+  // Debug log every callback for 1h
+  const ts = Date.now();
+  console.log("[callback]", { nick, profileId, stateLen: state.length, accountId: accountId.slice(0, 12), error, hasState: !!state });
+  ctx.waitUntil(env.KV.put(`debug:callback:${ts}:${nick}`, JSON.stringify({ ts, nick, profileId, finalRedirect, accountId, state, error, ua: request.headers.get("user-agent") || "" }), { expirationTtl: 3600 }));
+
   // Single-use state validation — best-effort (KV race + Zernio stripping)
   let stateData: Storage.StatePayload | null = null;
   if (state) {
     stateData = await Storage.getState(env.KV, state);
     if (!stateData) {
       // State missing or already used (KV eventual consistency or back-button replay).
-      // Don't block — fall through to dedup below. Dedup on callback:profileId will prevent duplicate Telegram.
+      // Don't block — fall through to health check + dedup below.
     } else {
-      // Validate state matches query (basic tamper check)
       if (stateData.nick !== nick || stateData.profileId !== profileId) {
         await Storage.deleteState(env.KV, state);
         return new Response(null, {
           status: 302,
-          headers: {
-            Location: redirectTarget,
-            "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-            Pragma: "no-cache",
-            ...corsHeaders(),
-          },
+          headers: { Location: redirectTarget, "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", Pragma: "no-cache", ...corsHeaders() },
         });
       }
-      // Consume state — single use (best-effort)
       await Storage.deleteState(env.KV, state);
     }
   }
 
   const success = !error;
   if (success) {
-    // Notify on any successful OAuth — dedup below prevents back-button duplicate.
-    // Previous strict state-only gate broke legitimate flows when KV was eventually consistent
-    // or Zernio stripped the state param. Dedup on `callback:nick:profileId` (120s) is the back-button guard.
-    const shouldNotify = true;
-
-    if (shouldNotify) {
-      const dedupSuffix = accountId ? `${nick}:${accountId}` : `callback:${nick}:${profileId}`;
-      if (await Storage.isDeduped(env.KV, dedupSuffix)) {
-        // Already notified within 120s — just redirect
-      } else {
-        await Storage.setDedup(env.KV, dedupSuffix, 120);
-        if (accountId) {
-          const callbackKey = `callback:${nick}:${profileId}`;
-          if (!(await Storage.isDeduped(env.KV, callbackKey))) {
-            await Storage.setDedup(env.KV, callbackKey, 120);
-          }
+    // Verify Zernio actually created account before claiming success
+    let healthOk = false;
+    let healthTotal = -1;
+    let healthBefore = stateData ? stateData.totalBefore : -1;
+    try {
+      const rec = await Storage.getNickname(env.KV, nick);
+      if (rec) {
+        const host = normalizeHost(env.ZERNIO_HOST);
+        const c = await countForNickSharded(host, rec.apiKey, nick);
+        healthTotal = c.total;
+        // Consider success if total increased vs before, or if no before and total>0, or if accountId present
+        if (stateData) healthOk = c.total > stateData.totalBefore;
+        else healthOk = c.total > 0 || !!accountId;
+        // If health check says not yet increased, wait 1.5s and re-check once (Zernio async)
+        if (!healthOk && c.total <= (stateData ? stateData.totalBefore : 0)) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const c2 = await countForNickSharded(host, rec.apiKey, nick);
+          healthTotal = c2.total;
+          if (stateData) healthOk = c2.total > stateData.totalBefore;
+          else healthOk = c2.total > 0;
         }
-        const chats = await Storage.listTgChats(env.KV);
-        const msg = `✅ *${nick}* — Google Ads connected`;
-        const promises = chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"));
-        ctx.waitUntil(Promise.all(promises));
       }
+    } catch (e) {
+      console.log("[callback health check failed]", String(e));
+    }
+
+    if (!healthOk) {
+      // OAuth completed but Zernio shows no new account — likely user canceled, scope denied, or Zernio error
+      // Dedup warnings per 60s to avoid spam, but don't claim success
+      const warnDedup = `warn:${nick}:${profileId}`;
+      if (!(await Storage.isDeduped(env.KV, warnDedup))) {
+        await Storage.setDedup(env.KV, warnDedup, 60);
+        const chats = await Storage.listTgChats(env.KV);
+        const msg = `⚠️ *${nick}* — OAuth finished but no account added (health ${healthTotal}/${healthBefore}). Check Zernio dashboard / re-grant scopes.`;
+        ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"))));
+      }
+      // Still redirect to thanks but with flag so UI can show retry
+      const url = new URL(redirectTarget);
+      url.searchParams.set("zernio_status", "not_connected");
+      return new Response(null, {
+        status: 302,
+        headers: { Location: url.toString(), "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", Pragma: "no-cache", ...corsHeaders() },
+      });
+    }
+
+    // Health verified — success dedup on callback:profileId (or accountId)
+    const dedupSuffix = accountId ? `${nick}:${accountId}` : `callback:${nick}:${profileId}`;
+    if (!(await Storage.isDeduped(env.KV, dedupSuffix))) {
+      await Storage.setDedup(env.KV, dedupSuffix, 120);
+      if (accountId) {
+        const cbKey = `callback:${nick}:${profileId}`;
+        if (!(await Storage.isDeduped(env.KV, cbKey))) await Storage.setDedup(env.KV, cbKey, 120);
+      }
+      const chats = await Storage.listTgChats(env.KV);
+      const msg = `✅ *${nick}* — Google Ads connected (${healthTotal}/2)`;
+      ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"))));
     }
   } else {
-    // Error case: still redirect but optionally notify
     const chats = await Storage.listTgChats(env.KV);
     const msg = `⚠️ *${nick}* — OAuth error: ${error}`;
     ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"))));
   }
 
-  // 302 redirect to final thank-you page — no-store to reduce bfcache replay
   return new Response(null, {
     status: 302,
-    headers: {
-      Location: redirectTarget,
-      "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-      Pragma: "no-cache",
-      ...corsHeaders(),
-    },
+    headers: { Location: redirectTarget, "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", Pragma: "no-cache", ...corsHeaders() },
   });
 }
 
@@ -755,9 +819,14 @@ export default {
       }
 
       if (pathname === "/thanks" && method === "GET") {
+        const u = new URL(request.url);
+        const status = u.searchParams.get("zernio_status");
+        const extra = status === "not_connected"
+          ? `<div class="card" style="border-color:#fbbc04;background:#fffbe6"><h2 style="color:#b45309">Not connected</h2><p>OAuth finished but Zernio shows no new account. Check that you granted <b>adwords</b> scope and didn't cancel. Then <a href="/">retry</a>. Debug: <a href="/api/health?raw=1">/api/health</a> / <a href="/api/debug/callback-log">callback log</a></p></div>`
+          : "";
         const html = demoHtml(
           "Thank You",
-          `<div class="card"><h2>Thank you!</h2><p>Your Google Ads account has been connected through Zernio.</p><p><a href="/">Back to demo</a></p></div>`,
+          `${extra}<div class="card"><h2>Thank you!</h2><p>Your Google Ads account has been connected through Zernio.</p><p><a href="/">Back to demo</a></p></div>`,
         );
         return new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0", Pragma: "no-cache", ...corsHeaders() } });
       }
@@ -770,6 +839,16 @@ export default {
 
       if (pathname === "/api/health" && method === "GET") {
         const resp = await handleHealth(request, env);
+        return withCors(resp);
+      }
+
+      if (pathname === "/api/health-raw" && method === "GET") {
+        const resp = await handleHealthRaw(request, env);
+        return withCors(resp);
+      }
+
+      if (pathname === "/api/debug/callback-log" && method === "GET") {
+        const resp = await handleDebugCallbackLog(request, env);
         return withCors(resp);
       }
 

@@ -56,6 +56,17 @@ function buildEmbedJs(): string {
   let zernioUsed = 0;
   let zernioPollTimer = null;
 
+  // Back-button bfcache guard — prevent duplicate notify after user returns via Back
+  try {
+    window.addEventListener('pageshow', function(e){
+      if (e.persisted) {
+        // Clear any pending poll and avoid re-triggering connect
+        try { sessionStorage.removeItem('zernio_redirect'); } catch(e2){}
+        // Do not auto-notify on bfcache restore
+      }
+    });
+  } catch(e){}
+
   function logError(msg){ try{ console.error(msg); }catch(e){} }
 
   if (!redirectUrl) {
@@ -448,24 +459,24 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
 
   const success = !error;
   if (success) {
-    // Deduplicate notifications
-    const dedupSuffix = accountId ? `${nick}:${accountId}` : `${nick}:${profileId}:${Date.now()}`;
-    const isDup = accountId ? await Storage.isDeduped(env.KV, dedupSuffix) : false;
-    if (!isDup) {
-      if (accountId) await Storage.setDedup(env.KV, dedupSuffix, 120);
-      // Notify Telegram
+    // Deterministic dedup — fixes back-button duplicate when accountId is missing.
+    // Previous code used Date.now() in key and notified before altDedup check.
+    const dedupSuffix = accountId ? `${nick}:${accountId}` : `callback:${nick}:${profileId}`;
+    if (await Storage.isDeduped(env.KV, dedupSuffix)) {
+      // Already notified within 120s — just redirect, no second Telegram message
+    } else {
+      await Storage.setDedup(env.KV, dedupSuffix, 120);
+      // Also set callback dedup for accountId-less flow to cover both paths
+      if (accountId) {
+        const callbackKey = `callback:${nick}:${profileId}`;
+        if (!(await Storage.isDeduped(env.KV, callbackKey))) {
+          await Storage.setDedup(env.KV, callbackKey, 120);
+        }
+      }
       const chats = await Storage.listTgChats(env.KV);
       const msg = `✅ *${nick}* — Google Ads connected`;
       const promises = chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"));
       ctx.waitUntil(Promise.all(promises));
-      // If accountId not provided, we still notify once per callback but dedup via profile+time
-      if (!accountId) {
-        const altDedup = `${nick}:${profileId}`;
-        // don't dedup blindly if no accountId; use short dedup to prevent double-fire
-        if (!(await Storage.isDeduped(env.KV, altDedup))) {
-          await Storage.setDedup(env.KV, altDedup, 120);
-        }
-      }
     }
   } else {
     // Error case: still redirect but optionally notify
@@ -474,11 +485,13 @@ async function handleOAuthCallback(request: Request, env: Env, ctx: ExecutionCon
     ctx.waitUntil(Promise.all(chats.map((c) => sendTelegramMessage(env, c.id, msg, "Markdown"))));
   }
 
-  // 302 redirect to final thank-you page
+  // 302 redirect to final thank-you page — no-store to reduce bfcache replay
   return new Response(null, {
     status: 302,
     headers: {
       Location: redirectTarget,
+      "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+      Pragma: "no-cache",
       ...corsHeaders(),
     },
   });
@@ -565,11 +578,13 @@ async function handleNotify(request: Request, env: Env, ctx: ExecutionContext): 
   const accountId = (body["accountId"] as string) || (body["account_id"] as string) || "";
   if (!nick) return jsonWithCors({ error: "nick required" }, 400);
 
-  const dedupSuffix = accountId ? `${nick}:${accountId}` : `${nick}:notify`;
-  if (accountId && (await Storage.isDeduped(env.KV, dedupSuffix))) {
+  // Poll fallback uses poll-<timestamp> unique each time — dedup per nick for 120s to prevent back-button flood
+  const isPoll = accountId.startsWith("poll-");
+  const dedupSuffix = isPoll ? `notify:${nick}` : accountId ? `${nick}:${accountId}` : `${nick}:notify`;
+  if (await Storage.isDeduped(env.KV, dedupSuffix)) {
     return jsonWithCors({ ok: true, deduped: true });
   }
-  if (accountId) await Storage.setDedup(env.KV, dedupSuffix, 120);
+  await Storage.setDedup(env.KV, dedupSuffix, 120);
 
   const chats = await Storage.listTgChats(env.KV);
   const msg = `✅ *${nick}* — Google Ads connected`;
